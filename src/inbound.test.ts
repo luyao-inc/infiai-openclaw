@@ -30,6 +30,7 @@ import {
   isProviderUnavailableText,
   isInfiaiSessionControlCommand,
   isCallLifecycleCustomMessage,
+  isCreatorTeamInvitation,
   isManagedBotNonConversationalMessage,
   isExactInfiaiSilentReply,
   isInfiaiInteractiveInboundTurn,
@@ -1722,4 +1723,15 @@ test("Sonar auxiliary usage survives truncated transcript details without billin
     assert.equal(got?.outputTokens, 20);
     assert.deepEqual(got?.rawUsage.auxiliaryUsages, [auxiliaryUsage]);
   } finally { await fs.rm(dir, { recursive: true, force: true }); }
+});
+
+
+test("team invitations are recognized separately from ordinary custom messages", () => {
+  const invite = {
+    contentType: 110,
+    customElem: { data: JSON.stringify({ type: "creator_team_invite", inviteID: "test" }) },
+  } as Parameters<typeof isCreatorTeamInvitation>[0];
+
+  assert.equal(isCreatorTeamInvitation(invite), true);
+  assert.equal(isCreatorTeamInvitation({ ...invite, customElem: { ...invite.customElem!, data: "{}" } }), false);
 });

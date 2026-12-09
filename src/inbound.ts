@@ -1218,6 +1218,15 @@ function isInfiaiTypingCustomMessage(msg: MessageItem): boolean {
   }
 }
 
+export function isCreatorTeamInvitation(msg: MessageItem): boolean {
+  if (Number(msg.contentType) !== Number(MessageType.CustomMessage)) return false;
+  try {
+    return JSON.parse(msg.customElem?.data || "").type === "creator_team_invite";
+  } catch {
+    return false;
+  }
+}
+
 export function isCallLifecycleCustomMessage(msg: MessageItem): boolean {
   if (Number(msg.contentType) !== Number(MessageType.CustomMessage)) {
     return false;
@@ -6510,7 +6519,7 @@ const inboundControlTexts = new WeakMap<object,string>();
 const seenReplyControls = new BoundedExpiringCache<boolean>();
 export async function processInboundMessage(api: any, client: OpenIMClientState, msg: MessageItem): Promise<void> {
  const self = String(client.config.userID);
- if (isAssistantEchoMessage(msg, self) || isOutgoingSingleChatSyncMessage(msg, self) || isInfiaiTypingCustomMessage(msg) || isCallLifecycleCustomMessage(msg) || isOpenIMNotificationMessage(msg)) return;
+ if (isAssistantEchoMessage(msg, self) || isOutgoingSingleChatSyncMessage(msg, self) || isInfiaiTypingCustomMessage(msg) || isCallLifecycleCustomMessage(msg) || isCreatorTeamInvitation(msg) || isOpenIMNotificationMessage(msg)) return;
  const group = isGroupMessage(msg), actor = String(msg.sendID || "");
  const conversationID = resolveInfiaiConversationID(msg);
  const key = `reply:${client.config.accountId}:${conversationID}`;
@@ -6565,7 +6574,7 @@ async function processInboundMessageInLane(
   if (isInfiaiTypingCustomMessage(msg)) {
     return;
   }
-  if (isCallLifecycleCustomMessage(msg)) {
+  if (isCallLifecycleCustomMessage(msg) || isCreatorTeamInvitation(msg)) {
     return;
   }
   if (inboundSource === ASSISTANT_ONBOARDING_MESSAGE_SOURCE) {
