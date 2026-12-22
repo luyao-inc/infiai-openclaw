@@ -65,6 +65,7 @@ const RESET_STALE_SESSION_ON_WORKSPACE_UPDATE_ENV =
 const OPENCLAW_RUNTIME_VERSION = "2026.7.1";
 const ASSISTANT_MESSAGE_SOURCE = "infiai_assistant";
 const HUMAN_SELF_ASSISTANT_MESSAGE_SOURCE = "infiai_human_self_assistant";
+const FRIEND_AUTO_GREETING_SOURCE = "friend_auto_greeting";
 const ASSISTANT_ONBOARDING_MESSAGE_SOURCE = "assistant_onboarding";
 const TASK_MESSAGE_SOURCE = "claw_scheduled_task";
 const MESSAGE_KIND_TASK_OUTBOUND = "task_outbound";
@@ -6518,6 +6519,8 @@ const inboundReplyTurns = new WeakMap<object, InboundReplyTurn>();
 const inboundControlTexts = new WeakMap<object,string>();
 const seenReplyControls = new BoundedExpiringCache<boolean>();
 export async function processInboundMessage(api: any, client: OpenIMClientState, msg: MessageItem): Promise<void> {
+ // A friendship greeting is display-only, even when its text resembles a reply command.
+ if (getInfiaiMessageSource(msg) === FRIEND_AUTO_GREETING_SOURCE) return;
  const self = String(client.config.userID);
  if (isAssistantEchoMessage(msg, self) || isOutgoingSingleChatSyncMessage(msg, self) || isInfiaiTypingCustomMessage(msg) || isCallLifecycleCustomMessage(msg) || isCreatorTeamInvitation(msg) || isOpenIMNotificationMessage(msg)) return;
  const group = isGroupMessage(msg), actor = String(msg.sendID || "");

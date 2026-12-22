@@ -28,6 +28,14 @@ test("OpenIM dispatch separates system contracts from owner and visitor messages
     const captured: any[] = [];
     const api = {config:cfg,logger:{warn:()=>{},info:()=>{},error:()=>{}},runtime:{channel:{routing:{resolveAgentRoute:()=>({agentId,matchedBy:"binding"})},reply:{dispatchReplyWithBufferedBlockDispatcher:async ({ctx}:any)=>{captured.push({...ctx,trustedMemoryForTest:getInfiaiToolContext()?.memoryContext});throw new Error("test stops before model generation");}}}}};
     const client = {config:{accountId,userID:"prompt-owner",inboundWhitelist:[],requireMention:true,chatApiAddr:"http://prompt-test.invalid"},gatewayConfig:cfg,sdk:{}};
+    const beforeGreeting = requests.length;
+    await processInboundMessage(api, client as any, {
+      sendID: "prompt-visitor", recvID: "prompt-owner", sessionType: 1, contentType: 101,
+      textElem: {content: "你好"}, clientMsgID: "friend-greeting", sendTime: Date.now(),
+      ex: JSON.stringify({infiai: {source: "friend_auto_greeting"}}),
+    } as any);
+    assert.equal(requests.length, beforeGreeting);
+    assert.equal(captured.length, 0);
     for (const sender of ["prompt-owner", "prompt-visitor"]) {
       await processInboundMessage(api, client as any, {sendID:sender,recvID:"prompt-owner",sessionType:1,contentType:101,textElem:{content:sender==="prompt-owner"?"刚才没发出去，主动发消息的权限在哪里开？":"你好"},clientMsgID:"prompt-system-"+sender,sendTime:Date.now(),senderNickname:sender,senderPlatformID:5,ex:JSON.stringify({infiai:{source:sender==="prompt-owner"?"infiai_human_self_assistant":""}})} as any);
     }
