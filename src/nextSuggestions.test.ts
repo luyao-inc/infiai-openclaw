@@ -26,8 +26,9 @@ const make = (key = "session", enabled = true) =>
 test("auto delivery uses message arrays while other modes keep their existing prompt",()=>{
  const turn=new SuggestionTurn({...make().options,format:"json_object",messageBoundaries:true});
  const schema=JSON.parse(/结构：(\{[^\n]*\})。先完成/.exec(turn.prompt())![1]);
- assert.deepEqual(Object.keys(schema).sort(),["messages","nextSuggestions"]);
+ assert.deepEqual(Object.keys(schema),["nextSuggestions","messages"]);
  assert.equal(schema.nextSuggestions.nonce,turn.nonce);
+ assert.deepEqual([schema.nextSuggestions.items.length,schema.nextSuggestions.more.length,schema.nextSuggestions.further.length],[3,3,4]);
  assert.ok(Array.isArray(schema.messages));
  assert.ok(!turn.prompt().includes("名称甲、名称乙、名称丙"));
  assert.ok(!turn.prompt().includes("多份独立成品"));
@@ -213,4 +214,53 @@ test("outgoing IM sync cannot trigger the sender own assistant or charge it", ()
   assert.equal(isOutgoingSingleChatSyncMessage(msg,"B"),false);
   assert.equal(isOutgoingSingleChatSyncMessage({...msg,recvID:"A"},"A"),false);
   assert.equal(isOutgoingSingleChatSyncMessage({...msg,groupID:"g",sessionType:3},"A"),false);
+});
+test("missing output only fills the first page without unrelated alternates",()=>{
+ const t=make();
+ const r=t.envelope(t.parse("你好呀").items)!;
+ assert.equal(r.items.length,3);
+ assert.equal(new Set(r.items.map(x=>x.text)).size,3);
+ assert.deepEqual(r.alternatives,[]);
+});
+
+test("model supplies all pages without lexical overlap or forwarding private fields",()=>{
+ const t=new SuggestionTurn({...make().options,userText:"嗯嗯",format:"json_object",messageBoundaries:true});
+ const items=Array.from({length:9},(_,i)=>({kind:"question",text:"第"+(i+1)+"种方法好学吗？"}));
+ const parsed=t.parse(JSON.stringify({messages:["没问题"],nextSuggestions:{nonce:t.nonce,reason:"follow_up",userGoal:"internal",items}}));
+ const result=t.envelope(parsed.items)!;
+ assert.equal(result.items.length,3);
+ assert.deepEqual([...result.items,...result.alternatives!].map(i=>i.text),items.map(i=>i.text));
+ assert.equal(t.diagnostics().fallbackCount,0);
+ assert.ok(!JSON.stringify(result).includes("internal"));
+});
+
+test("valid alternatives replace invalid suggestions before static backfill",()=>{
+ const t=new SuggestionTurn({...make().options,format:"json_object"});
+ const items=["好呀","好呀？","https://example.org","再聊聊吧","可以吗"].map(text=>({kind:"reply",text}));
+ const parsed=t.parse(JSON.stringify({answer:"当然",nextSuggestions:{nonce:t.nonce,reason:"follow_up",items}}));
+ assert.equal(t.envelope(parsed.items)?.items.length,3);
+ assert.equal(t.diagnostics().fallbackCount,0);
+ t.envelope(parsed.items.slice(0,1));
+ assert.equal(t.diagnostics().fallbackCount,2);
+});
+
+test("explicit structured refusal or opt-out suppresses even contradictory items; nonce mismatch cannot backfill",()=>{
+ for(const reason of ["user_opt_out","refusal","follow_up"]){
+  const t=new SuggestionTurn({...make().options,format:"json_object",messageBoundaries:true});
+  assert.ok(t.messageBoundaryContext()?.includes(t.nonce));
+  const parsed=t.parse(JSON.stringify({answer:"好",nextSuggestions:{nonce:reason==="follow_up"?"wrong":t.nonce,reason,items:[{kind:"question",text:"聊点别的？"}]}}));
+  assert.deepEqual(t.envelope(parsed.items)?.items,[]);
+ }
+});
+
+test("a spare replaces a duplicate without adding a fourth page",()=>{
+ const t=new SuggestionTurn({...make().options,format:"json_object"});
+ for(const duplicate of [true,false]){
+   const items=Array.from({length:10},(_,i)=>({kind:"question",text:"方法"+(duplicate && i===3?0:i)+"呢？"}));
+   const parsed=t.parse(JSON.stringify({answer:"好",nextSuggestions:{nonce:t.nonce,items:items.slice(0,3),more:items.slice(3,6),further:items.slice(6)}}));
+   const result=t.envelope(parsed.items)!;
+   const pool=[...result.items,...result.alternatives!];
+   assert.equal(new Set(pool.map(i=>i.text)).size,9);
+   assert.equal(pool[8].text,duplicate?"方法9呢？":"方法8呢？");
+ }
 });
