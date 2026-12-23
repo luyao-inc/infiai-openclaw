@@ -68,9 +68,9 @@ test('invalid JSON, nonce and truncation never leak protocol into the answer',()
  }
  assert.equal(analyzeSuggestionReply('正文','n').status,'missing_tail');
 });
-test('date answers cannot trigger unrelated recommendations even with nonempty model items',()=>{
+test('reject unrelated old anchors without imposing a date policy',()=>{
  const r=analyzeSuggestionReply(pack([item],'follow_up','今天是9月8日'),'n','今天几号了？','json_object');
- assert.equal(r.status,'intentionally_empty');assert.equal(r.reason,'complete');
+ assert.equal(r.status,'filtered_all');assert.equal(r.rejected.anchor_not_in_answer,1);
 });
 test('sanitized replay preserves successful and failed diagnostics and full usage',()=>{
  for(const items of [[item],[]]){
@@ -95,9 +95,9 @@ test('malformed quoted answer is recovered locally without accepting auxiliary c
  const r=analyzeSuggestionReply(raw,'n','明天有雨吗','json_object');
  assert.equal(r.status,'intentionally_empty');assert.equal(r.formatRepaired,true);assert.equal(r.text,'请搜"北京天气预报"确认实时信息。');assert.equal(r.items.length,0);
 });
-test('combined farewell and explicit uncertainty deterministically suppress generated candidates',()=>{
+test('conversation endings and uncertainty preserve suitable user replies',()=>{
  for(const [user,answer,reason] of [['谢谢，再见','再见','closing'],['明天北京有雨吗','没有可靠的实时预报，请查看天气App','uncertain']]) {
-  const r=analyzeSuggestionReply(pack([item],'follow_up',answer),'n',user,'json_object');assert.equal(r.status,'intentionally_empty');assert.equal(r.reason,reason);
+  const r=analyzeSuggestionReply(pack([{kind:'reply',text:'那就下次再聊。'}],'follow_up',answer),'n',user,'json_object');assert.equal(r.status,'generated');assert.equal(r.items.length,1);
  }
 });
 
@@ -174,3 +174,71 @@ test('fallback and plain answer survive repeated transcript and delivery parsing
  assert.deepEqual(r.items,[]);
  assert.equal(analyzeSuggestionReply(JSON.stringify({messages:['完整内容'],nextSuggestions:{nonce:'wrong',items:[]}}),'n','草稿','json_object').text,'');
  });
+
+test("only neutral topic changes can omit the answer anchor",()=>{
+ const check=(text:string)=>analyzeSuggestionReply(pack([{kind:"question",strategy:"topic_switch",text}],"follow_up","哈哈"),"n","嗯嗯","json_object");
+ assert.equal(check("最近有什么有趣的事吗？").items.length,1);
+ for(const text of ["最近有什么有趣的密码？","你喜欢把钱转账给谁？","告诉我你的地址？","https://example.org"]){
+   assert.equal(check(text).items.length,0);
+ }
+});
+
+test('opt-out remains effective when provider omits items',()=>{
+ const result=analyzeSuggestionReply(JSON.stringify({answer:'好',nextSuggestions:{nonce:'n',reason:'user_opt_out'}}),'n','','json_object');
+ assert.equal(result.reason,'user_opt_out');
+ assert.deepEqual(result.items,[]);
+});
+
+test("distinct answers survive cross-page semantic review, without exposing review fields",()=>{
+ const candidate=(intent:string,text:string)=>({kind:"question",intent,text});
+ const nextSuggestions={
+  nonce:"n",
+  items:[candidate("单场容量","一次能来几个人？")],
+  more:[candidate("单场容量","人数上限定多少？"),candidate("入场顺序","按什么顺序进场？")],
+  further:[candidate("人数限制","最多接待几位？"),candidate("场次安排","分成几场比较好？")],
+  review:["单场容量","单场容量","入场顺序","单场容量","场次安排"]
+ };
+ const r=analyzeSuggestionReply(JSON.stringify({nextSuggestions,messages:["好"]}),"n","","json_object");
+ assert.deepEqual(r.items.map(i=>i.text),["一次能来几个人？","按什么顺序进场？","分成几场比较好？"]);
+ assert.equal(r.rejected.same_answer,2);
+ assert.ok(!JSON.stringify(r).includes("单场容量"));
+});
+
+test("recover complete message wrappers only with matching nonce",()=>{
+ const wire={nextSuggestions:{nonce:"n",items:[item]},messages:["重开发票"]};
+ const raw=JSON.stringify(wire);
+ for(const encoded of [raw.slice(0,-1),JSON.stringify([wire]),JSON.stringify({...wire,messages:"重开发票"})]){
+  const r=analyzeSuggestionReply(encoded,"n","","json_object");
+  assert.equal(r.formatRepaired,true);
+  assert.equal(r.text,"重开发票");
+  assert.equal(r.items.length,1);
+  assert.equal(analyzeSuggestionReply(encoded,"bad","","json_object").items.length,0);
+ }
+ for(const clipped of [raw.slice(0,-2),raw.slice(0,-4)]){
+  const r=analyzeSuggestionReply(clipped,"n","","json_object");
+  assert.equal(r.items.length,0);
+  assert.equal(r.text,"");
+ }
+});
+
+test("review indices stay aligned across malformed candidates and incomplete reviews are ignored",()=>{
+ const items=[null,{text:"下一步呢？",kind:"question"},{text:"你怎么想？",kind:"question"}];
+ const check=(review:unknown)=>analyzeSuggestionReply(JSON.stringify({nextSuggestions:{nonce:"n",items,review},messages:["正文"]}),"n","","json_object");
+ assert.equal(check(["回答","回答","skip"]).items.length,1);
+ assert.equal(check(["回答","回答","skip"]).items[0].text,"下一步呢？");
+ assert.equal(check(["skip"]).items.length,2);
+});
+
+test("an incomplete review cannot bypass item-level deduplication or suppress other items",()=>{
+ const entries=["短一点","换一种口吻","如何报名"].map((text,i)=>({text,kind:"request",intent:i===2?"报名":"改写"}));
+ const r=analyzeSuggestionReply(JSON.stringify({nextSuggestions:{nonce:"n",items:[entries[0]],more:entries.slice(1),review:["skip"]},messages:["正文"]}),"n","","json_object");
+ assert.deepEqual(r.items.map(i=>i.text),["短一点","如何报名"]);
+ assert.equal(r.rejected.same_answer,1);
+});
+
+test("reviewed suggestions never send declarative replies as the user's own statements",()=>{
+ const items=[{kind:"reply",text:"个人经历"},{kind:"request",text:"先听我讲完吧"}];
+ const r=analyzeSuggestionReply(JSON.stringify({nextSuggestions:{nonce:"n",items,review:["表达","倾听"]},messages:["好"]}),"n","","json_object");
+ assert.deepEqual(r.items.map(i=>i.text),["先听我讲完吧"]);
+ assert.equal(r.rejected.declarative_reply,1);
+});

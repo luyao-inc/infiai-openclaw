@@ -7970,11 +7970,7 @@ async function processInboundMessageInLane(
       );
     };
 
-    try {
-      await withSuggestionTurn(suggestionTurn, runDispatch);
-    } finally {
-      api.logger?.info?.(`[infiai-next-suggestions] ${JSON.stringify(suggestionTurn.diagnostics())}`);
-    }
+    await withSuggestionTurn(suggestionTurn, runDispatch);
     if (bufferedImages.size && await checkReplyMemory("") === "") {
       await deliverImages(bufferedImages).catch(() => {}); // The send path logs the failure.
     }
@@ -8286,6 +8282,9 @@ async function processInboundMessageInLane(
       // ignore secondary send errors
     }
   } finally {
+    // Buffered parts are delivered after dispatch. Log once, after the last
+    // part had a chance to attach its envelope and report the actual outcome.
+    api.logger?.info?.(`[infiai-next-suggestions] ${JSON.stringify(suggestionTurn.diagnostics())}`);
     // Wait for the final keepalive request before clearing typing. Otherwise a
     // slow refresh can finish after the false update and leave typing stuck on.
     await stopTypingKeepalive();

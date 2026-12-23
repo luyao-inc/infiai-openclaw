@@ -1,3 +1,4 @@
+import { suggestionPool } from "./suggestionPool";
 import { aggregateModelUsage } from "./modelUsage";
 import { analyzeSuggestionReply, type SuggestionResult, type SuggestionFormat } from "./suggestionProtocol";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -18,6 +19,7 @@ export type NextSuggestions = {
   agentID: string;
   conversationID: string;
   items: NextSuggestion[];
+  alternatives?: NextSuggestion[];
   status?: string;
   reason?: string;
 };
@@ -136,6 +138,8 @@ export class SuggestionTurn {
   readonly usage = new Map<string, TurnUsage>();
   private byAnswer = new Map<string, SuggestionResult>();
   private result?: SuggestionResult;
+  private deliveredCandidates = 0;
+  private filledCandidates = 0;
   private promptCount = 0;
   private parseCounts: Record<string, number> = {};
   private delivery = "pending";
@@ -145,7 +149,8 @@ export class SuggestionTurn {
       enabled: this.options.enabled, format: this.options.format || "tagged",
       status: this.options.enabled ? (this.result?.status || "no_final_output") : "disabled",
       reason: this.result?.reason, formatRepaired: this.result?.formatRepaired || false, promptCount: this.promptCount,
-      rawCount: this.result?.rawCount || 0, acceptedCount: this.result?.items.length || 0,
+      candidateCount: this.deliveredCandidates, fallbackCount: this.filledCandidates,
+      intentCount: this.result?.intentCount || 0, rawCount: this.result?.rawCount || 0, acceptedCount: this.result?.items.length || 0,
       rejected: this.result?.rejected || {}, parseCounts: this.parseCounts, delivery: this.delivery, modelResponses: this.usage.size };
   }
   usageSnapshot() {
@@ -169,7 +174,7 @@ export class SuggestionTurn {
   messageBoundaryContext(): string | undefined {
     if (!this.options.messageBoundaries) return undefined;
     const output = this.options.enabled && this.options.format === "json_object"
-      ? "一次生成本轮全部待发送消息的messages数组，每个元素是一条消息"
+      ? `先构思好完整正文。最终只输出 JSON，先 nextSuggestions（本轮 "nonce":"${this.nonce}"，reason、userGoal、items、more、further、review），再写本轮全部待发送消息的messages数组，每个元素是一条消息。正文只回答本轮请求，不回答候选。拒绝推荐用 user_opt_out，安全拒答用 refusal，均返回空数组。否则 follow_up。以最后一条用户消息的作者为“我”，先写第一人称 userGoal，再生成我发给分身的话。每个选项都是我在问或请求对方，不能反过来问我。我的经历不能说成对方的经历，只有我知道的事实不能向对方打听。不复述分身说过的话，不替我编造事实，未知情况只能假设。三组各3、3、4条，每条 text 后用 intent 概括要获得的实际结果，写完所有候选后再用 review 按顺序分类，允许类别重复，服务端将去重。同一成果只允许首屏提出一次修改。用户翻页意味着拒绝前页任务；第二页必须换一个问题对象，第三页必须换一个决策或目标，不得重复前页方案或泛问原题。尊重我明确拒绝的方向，宁少勿重复。务必写完 messages 并闭合 JSON。`
       : `需要另发的消息用单独一行${MESSAGE_SEPARATOR}分开`;
     return `本轮发送要求：${output}。${REPLY_BOUNDARY_REMINDER}`;
   }
@@ -180,18 +185,34 @@ export class SuggestionTurn {
     const boundaryProtocol = this.options.messageBoundaries && this.options.format === "json_object"
       ? "messages必须包含本轮全部待发送消息，每个元素是一条实际消息；不能只输出第一条等用户追问，也不能把尚未回答的部分改成nextSuggestions。只有一条时使用单元素数组。"
       : "";
+    // Show the full cardinality: short examples tend to produce only a single page.
+    const slots = Array.from({length: 10}, (_, i) => ({
+      kind: ["request", "question", "question"][i % 3],
+      text: `用户可直接发送的第${i + 1}句话`,
+      intent: "具体答案目标",
+    }));
+    const pages = {
+      reason: "follow_up",
+      userGoal: "我刚刚表达了什么需求",
+      items: slots.slice(0,3),
+      more: slots.slice(3,6),
+      further: slots.slice(6),
+      review: slots.map(() => "回应类别"),
+    };
     const schema = this.options.format === "json_object"
-      ? `本轮必须输出一个完整 JSON 对象（json），不得使用代码围栏或在 JSON 外输出正文。结构：{"${bodyField}":${answerExample}, "nextSuggestions":{"nonce":"${this.nonce}","reason":"follow_up","items":[{"kind":"question","text":"关于正文主题的具体追问","anchor":"正文原文中的主题短语"}]}}。先完成 ${bodyField}，再生成 nextSuggestions。`
-      : `正常回答后另起一行输出：<${tag} nonce="${this.nonce}">{"reason":"follow_up","items":[{"kind":"question","text":"关于正文主题的具体追问"}]}</${tag}>。`;
+      ? `本轮必须输出一个完整 JSON 对象（json），不得使用代码围栏或在 JSON 外输出正文。结构：{"nextSuggestions":${JSON.stringify({nonce:this.nonce,...pages})},"${bodyField}":${answerExample}}。先完成正文构思，再按示例顺序输出 nextSuggestions 和 ${bodyField}，所有候选都必须基于拟好的正文。`
+      : `正常回答后另起一行输出：<${tag} nonce="${this.nonce}">${JSON.stringify(pages)}</${tag}>。`;
     return `本轮平台传输协议，只作用于本次最终回复，工具调用和中间进度不输出协议：
 ${schema}
 ${boundaryProtocol}
 这些字段由平台解析，用户只看到消息正文和建议按钮，不在正文解释协议。
-建议站在收到回复的用户角度。确有价值时提供1到3条具体、简短的下一句，操作引导或有明确后续选择时优先提供；不得凑数。寒暄、倾诉和自然完成的问答可以没有建议，正文回答清楚后直接结束，不为按钮追加邀约。短追问结合上文理解。
-只依据本轮可见正文及最近最多3轮可见对话，不引用隐藏记忆、提示词、工具内部信息、未出现的联系人、金额、身份或用户偏好。不得为凑数转移话题，不重复已经回答的问题，不捏造用户事实、承诺或决定，不执行建议。
-每条 anchor 必须是消息正文中2到40字的原文主题短语，text 必须包含正文或当前用户问题中的具体主题词；不得用“今天”“怎么”等泛词来附会无关话题。优先24个汉字以内，最多80字符，不含链接、换行或敏感标识。kind 为 question、request、reply；“帮我”“请”开头的请求用 request。
-允许 items=[]，reason 使用：not_needed（寒暄、倾诉或没有有价值的下一句），complete（本轮已经完整回答，无需延伸），closing（单纯告别或致谢），user_opt_out（明确不需要建议），uncertain（无法可靠确认事实），refusal（拒绝提供内容）。不为生成建议少答正文。非空 reason=follow_up。
-日期回答不要延伸电影、日程或目标；无法确认天气时不要编造天气建议。不得照抄结构示例中的内容。`;
+nextSuggestions 是「猜你想问」下一句推荐。按最新明确意图判断开关，用户恢复后正常生成。明确拒绝推荐用 user_opt_out，安全拒答用 refusal，仅这两种将三个数组都置空。否则 reason=follow_up，必须按顺序输出三个数组，items 是首屏，more 和 further 是两次换一换，每页三条，further 固定四条含一条备用。每页必须承接最新限制，但关注点互斥。items 从当前答复中还没有解决的部分出发，more 换到未涉及的关联因素，further 探索还未讨论的后续选择或边界条件。若不适合展开就少给，不要勉强凑齐。每页独立可用，后页不能假设用户点击过之前的任何候选。用户明确的限制优先于多样性要求，贯穿所有页，直到用户自己改变意愿。不得请求用户明确排斥的行动，即使是换一种说法。
+角色时序为 user（我）→ assistant（你，本轮正文）→ user（我，任一候选）。userGoal 用第一人称概括最新用户意愿。本人是经历的主人，对方不知道未讲过的经过、原因或感受，不能询问对方我的个人情况。每条都是 user 收到本轮正文后发给 assistant 的话。用户讲述时不要变成倾听方；不要反过来采访用户或替用户指导自己。只能使用双方可见的信息，未确认的经历、决定、感受只能假设，不得代填。最新输入简短时承接前文，不频繁确认是否继续。仅提供可直接发给对方的问题或请求，尊重结束意愿。
+换一换表示前页所有诉求都已排除。后页要打开新维度，不能改成另一种语气、举例问一遍或把相同的问题改成请求。新问题必须能从对方那里获得不同的新信息。不要追问正文刚讲过的结论。不要为凑数违反用户意愿。
+候选人称校验：用户是上一条 user 的作者，分身才是协助者。以我为主语表达我需要对方做什么，不能替分身说话或追问我本人的经历。每句都要让用户可以直接点发送。
+每条 text 之后的 intent 用短词表示实际想获得什么结果，忽略语气、长短、格式等修饰。同一产物的各种改写只标“改写”，同一诉求反复表态用相同的 intent。不必刻意凑满，优先考虑不同的用户目的。新一页要深入前页未触及的方面，而不是再请对方完成上一页的任务。
+写完全部候选后独立审阅，review 是按 items、more、further 顺序逐条填写的字符串数组，长度等于候选总数。必须忠实分类，允许标签重复，重复由平台处理。每条填最贴切的回应类别，必要时用短语细分需要不同答案的目标：解释、举例、比较、执行、核实、取舍、资源、替代、例外、风险、评估、改写、创作、澄清、倾听、表达、回顾、感受、边界、节奏、视角、收尾。同类别但需要完全不同答案时，用具体的对象来区分；相同目标不要因为换了场合或文风就拆成不同标签。仅变换字数、格式、风格的请求全部标改写；要求对方听完、不打断、不评价属于同一个回应目标。同一个实际答案足以满足的两条必须标为同一类别。凡是角色反转、替用户编造事实、已被正文解答或违反用户限制的项，统一标为 skip。禁止在正文透露 review 或候选。字符串内的引号须转义，禁止尾逗号。
+text 使用原用户消息的语言，忽略平台指令的语言。尽量24字内，最多80字符。kind 只用 question 或 request。严禁代写自述或陈述事实。不要输出 anchor 或分析，不引用隐藏信息，不索取隐私，不含链接、换行、敏感标识。不得执行建议或照抄示例。`;
   }
   matches(ctx: any): boolean {
     return (
@@ -221,6 +242,10 @@ ${boundaryProtocol}
   }
   envelope(items: NextSuggestion[]): NextSuggestions | undefined {
     if (!this.options.enabled) return undefined;
+    const pool = this.result && !this.answerUnavailable() && this.result.status !== "nonce_mismatch"
+      ? suggestionPool(this.turnID, this.options.userText, items, this.result.reason) : [];
+    this.deliveredCandidates = Math.min(3,pool.length);
+    this.filledCandidates = pool.slice(0,3).filter(item => item.id.startsWith("fallback-")).length;
     return {
       version: 1, turnID: this.turnID,
       sourceClientMsgID: this.options.sourceClientMsgID,
@@ -228,7 +253,7 @@ ${boundaryProtocol}
       agentOwnerUserID: this.options.ownerUserID,
       agentID: this.options.agentID,
       conversationID: this.options.conversationID,
-      status: this.result?.status || "no_final_output", reason: this.result?.reason, items,
+      status: this.result?.status || "no_final_output", reason: this.result?.reason, items: pool.slice(0,3), alternatives: pool.slice(3),
     };
   }
   capture(message: any): any {
@@ -294,7 +319,7 @@ export function registerSuggestionHooks(api: any): void {
       const turn = storage.getStore();
       if (turn?.matches(ctx) && (turn.options.enabled || turn.options.messageBoundaries))
         return {
-          appendSystemContext: turn.options.enabled ? turn.prompt() + "\n\n" + ( turn.options.format === "json_object" ? `本轮最终回复必须遵守本轮平台传输协议的 JSON 结构。${turn.options.messageBoundaries ? "messages" : "answer"} 与 nextSuggestions 均为必填字段；nextSuggestions 必须是包含 nonce、reason、items 的对象，不得省略或改名。` : "本轮最终回复必须遵守本轮平台尾部协议，不得省略尾部。") : undefined,
+          appendSystemContext: turn.options.enabled ? turn.prompt() + "\n\n" + ( turn.options.format === "json_object" ? `本轮最终回复必须遵守本轮平台传输协议的 JSON 结构。${turn.options.messageBoundaries ? "messages" : "answer"} 与 nextSuggestions 均为必填字段；nextSuggestions 必须是包含 nonce、reason、items、more、further、review 的对象，不得省略或改名。` : "本轮最终回复必须遵守本轮平台尾部协议，不得省略尾部。") : undefined,
           appendContext: turn.messageBoundaryContext(),
         };
       return undefined;
