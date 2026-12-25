@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   deliverReplyPlan,
   ReplyCancellationScopes,
+  ReplyCancelledError,
   waitForReply,
   InboundReplyTurn,
   relationshipRejectionCode,
@@ -46,6 +47,19 @@ test("send, confirm, delay and next send are strictly ordered", async () => {
     "send2",
     "ack2",
   ]);
+});
+
+test("cancel after synthesis releases the unsent part without retry or receipt", async () => {
+  const events: string[] = [];
+  const result = await deliverReplyPlan(parts, config, {
+    canSend: async () => true,
+    start: async () => true,
+    send: async () => { throw new ReplyCancelledError(); },
+    notSent: async (index) => { events.push("not_sent:" + index); },
+    confirm: async () => assert.fail("cancelled part confirmed"),
+  });
+  assert.deepEqual(events, ["not_sent:0"]);
+  assert.deepEqual(result, []);
 });
 
 test("explicit relationship refusals record one terminal failure without resend or tail", async () => {
