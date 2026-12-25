@@ -3923,11 +3923,11 @@ async function extractImageTextViaKBExtractor(
   mediaResult: StagedInboundMedia,
   imageItems: InboundMediaItem[]
 ): Promise<ExtractedMediaTextResult> {
-  if (!mediaResult.paths.length || imageItems.length === 0) {
+  if ((!mediaResult.paths.length && !mediaResult.urls.length) || imageItems.length === 0) {
     return { body: "", warnings: [], extractedCount: 0 };
   }
-  const imagePaths = mediaResult.paths
-    .map((p, index) => {
+  const imagePaths = Array.from({ length: Math.max(mediaResult.paths.length, mediaResult.urls.length) }, (_, index) => {
+      const p = mediaResult.paths[index];
       const url = normalizeString(mediaResult.urls[index]);
       return {
         path: p,
@@ -6967,8 +6967,9 @@ async function processInboundMessageInLane(
   let replyTurn: InboundReplyTurn | null = null;
   let readOnlySocialSource = false;
   let ownerReviewCalls = 0;
+  let ownerMediaCalls = 0;
   if (!inboundFromManagedBot && (!group || mentioned)) {
-    replyTurn = new InboundReplyTurn((path, body) => signedChatApiCall(client, path, body, {timeoutMs:5000}), {
+    replyTurn = new InboundReplyTurn((path, body) => signedChatApiCall(client, path, body, { timeoutMs: path.endsWith("/social_query") ? 90000 : path.endsWith("/resolve_voice") ? 50000 : path.startsWith("/claw/internal/tools/") ? 20000 : 5000 }), {
       ownerUserID:selfUid, agentID:businessAgentID, actorUserID:senderId,
       conversationID:resolveInfiaiConversationID(msg), sourceMsgID:String(msg.clientMsgID || msg.serverMsgID || ""), sourceTime:msg.sendTime || Date.now(), sourceSeq: msg.seq || 0, group,
     });
@@ -7696,13 +7697,25 @@ async function processInboundMessageInLane(
           humanSelfAssistant: !group && humanSelfAssistant,
           memoryContext: longTermMemoryContextText,
           setReplyMode: replyTurn?.textDelivery && !group ? (mode, scope) => replyTurn!.setReplyMode(mode, scope) : undefined,
+          markSocialHistory: () => { readOnlySocialSource = true; },
+          socialWorkspace: replyTurn?.textDelivery && !group && senderId === selfUid && humanSelfAssistant ? async (kind, params) => {
+            const read = kind === "social_query" || (kind === "resolve_voice" && !params.allowASR);
+            if (read ? ++ownerReviewCalls > 12 : ++ownerMediaCalls > 3) throw new Error("owner tool budget exceeded");
+            const result = await replyTurn!.readOwnerData(kind, params);
+            if (kind === "resolve_attachment" && !result?.requiresConfirmation) {
+              readOnlySocialSource = true;
+              return resolveHistoryAttachment(client, result, selfUid, businessAgentID);
+            }
+            if (kind === "social_query" || kind === "resolve_voice") readOnlySocialSource = true;
+            return result;
+          } : undefined,
           getSocialOverview: replyTurn?.textDelivery && !group && senderId === selfUid ? async (params) => {
-            if (++ownerReviewCalls > 3) throw new Error("owner read budget exceeded");
+            if (++ownerReviewCalls > 12) throw new Error("owner read budget exceeded");
             const result = await replyTurn!.readOwnerData("social_overview", params);
             readOnlySocialSource = true; return result;
           } : undefined,
           reviewConversations: replyTurn?.textDelivery && !group && senderId === selfUid ? async (params) => {
-            if (++ownerReviewCalls > 3) throw new Error("owner read budget exceeded");
+            if (++ownerReviewCalls > 12) throw new Error("owner read budget exceeded");
             const result = await replyTurn!.readOwnerData("review_agent_conversations", params);
             readOnlySocialSource = true; return result;
           } : undefined,
@@ -8313,4 +8326,86 @@ async function processInboundMessageInLane(
   } finally {
     if (replyTurn) { try { await replyTurn.finish(deliverySignal?.aborted ? "stop" : "finished"); } catch (error) { api.logger?.warn?.(`[infiai] reply delivery finish deferred: ${formatSdkError(error)}`); } }
   }
+}
+
+export async function resolveHistoryAttachment(
+  client: OpenIMClientState,
+  source: { contentType: number; content: string; serverMsgID: string; conversationID: string },
+  owner: string,
+  agentID: string,
+) {
+  const element = JSON.parse(source.content);
+  const message = {
+    clientMsgID: "history-" + source.serverMsgID,
+    serverMsgID: source.serverMsgID,
+    pictureElem: element, videoElem: element, fileElem: element,
+  } as MessageItem;
+  const items = source.contentType === 102 ? extractPictureMedia(message)
+    : source.contentType === 104 ? extractVideoMedia(message) : extractFileMedia(message);
+  const item = items[0];
+  const name = item?.url && resolveOpenImObjectName(item.url);
+  if (!name || !client.config.apiAddr || !source.serverMsgID || name.split("/").includes("..")) {
+    throw new Error("Unsupported history object");
+  }
+  // Rebuild against the trusted IM origin, including for the access URL fallback.
+  item.url = client.config.apiAddr.replace(/\/+$/, "") + "/object/" + name.split("/").map(encodeURIComponent).join("/");
+  const snapshotName = item.snapshotUrl && resolveOpenImObjectName(item.snapshotUrl);
+  item.snapshotUrl = undefined;
+  let coverOnly = false;
+  // The extractor runs in another container. Send the trusted object URL,
+  // never an agent-local filesystem path.
+  const describeImage = async (url: string) => {
+    const resolved = await resolveOpenImObjectAccessUrl(client, url);
+    return extractImageTextViaKBExtractor(
+      { images: [], warnings: [], paths: [], urls: [resolved], types: [] },
+      [{ kind: "image", url }],
+    );
+  };
+  const identity = { payerUserID: owner, actorUserID: owner, agentID, conversationID: source.conversationID };
+  let result: ExtractedMediaTextResult;
+  if (item.kind === "file") {
+    result = await extractFileTextViaKBExtractor(client, items);
+    if (result.visionActualCostMicros) {
+      const charge = await chargeActualCostUsage(client, message, {
+        ...identity, chargeCode: "vision_model_output", module: "media_vision",
+        provider: result.visionProvider || "aliyun-bailian", model: result.visionModels?.join(",") || "",
+        inputTokens: result.visionInputTokens || 0, outputTokens: result.visionOutputTokens || 0,
+        actualCostMicros: result.visionActualCostMicros, rawUsage: result.rawUsage,
+      });
+      if (!charge.allowed) throw new Error("Document billing unavailable");
+    }
+  } else {
+    const video = item.kind === "video";
+    if (video) await probeTranscribableMediaDurations(client, items);
+    const usage = {
+      ...identity, chargeCode: video ? "video_understanding" : "image_understanding",
+      module: video ? "media_video" : "media_image", quantity: 1,
+      durationSeconds: video ? billableMediaDurationSeconds(items) : undefined,
+    };
+    if (!(await chargeInboundMediaUsage(client, message, { ...usage, dryRun: true })).allowed) {
+      throw new Error("Media billing unavailable");
+    }
+    if (video) {
+      result = await extractTranscribableMediaText(client, items, message);
+      if (!result.extractedCount && snapshotName && !snapshotName.split("/").includes("..")) {
+        const cover = client.config.apiAddr.replace(/\/+$/, "") + "/object/" + snapshotName.split("/").map(encodeURIComponent).join("/");
+        usage.chargeCode = "image_understanding";
+        usage.module = "media_image";
+        usage.durationSeconds = undefined;
+        if (!(await chargeInboundMediaUsage(client, message, { ...usage, dryRun: true })).allowed) {
+          throw new Error("Cover billing unavailable");
+        }
+        result = await describeImage(cover);
+        coverOnly = result.extractedCount > 0;
+      }
+    } else {
+      result = await describeImage(item.url);
+    }
+    if (result.extractedCount && !(await chargeInboundMediaUsage(client, message, usage)).allowed) {
+      throw new Error("Media settlement unavailable");
+    }
+  }
+  return { evidenceOnly: true, text: result.body.slice(0, 12000), truncated: result.body.length > 12000,
+    coverage: coverOnly ? "video_cover_only" : item.kind === "video" ? "transcript" : item.kind,
+    status: coverOnly ? "partial" : result.extractedCount ? "available" : "unavailable" };
 }

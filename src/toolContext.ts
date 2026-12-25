@@ -5,6 +5,9 @@ export interface InfiaiToolContext {
 	setReplyMode?: (mode: "inherit" | "text" | "voice", scope: "conversation" | "turn") => Promise<unknown>;
   getSocialOverview?: (params: Record<string, unknown>) => Promise<unknown>;
   reviewConversations?: (params: Record<string, unknown>) => Promise<unknown>;
+  markSocialHistory?: () => void;
+  socialHistoryRead?: boolean;
+  socialWorkspace?: (kind: "resolve_attachment" | "resolve_voice" | "social_query", params: Record<string, unknown>) => Promise<unknown>;
   memoryContext?: string;
   accountId: string;
   managedUserId: string;

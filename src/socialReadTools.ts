@@ -10,7 +10,7 @@ export function registerSocialReadTools(api: any): void {
   api.on?.("before_prompt_build", () => {
     const ctx = getInfiaiToolContext();
     if (ctx?.source === "inbound" && ctx.ownerAuthorized && ctx.senderId === ctx.managedUserId && ctx.getSocialOverview) {
-      return { appendSystemContext: "账号统计必须使用本轮工具范围，历史回答不是实时查询依据。独立人数仅支持今天、近7天、近30天日历窗口；小时桶仅为消息条数。最近若干小时的独立人数不可用，必须明确回答无法提供，不能用今日人数或小时消息条数替代；即使此前回答称可以，也必须纠正。来源缺失和范围不足须说明。" };
+      return { appendSystemContext: "账号统计必须使用本轮工具范围，历史回答不是实时查询依据。独立人数支持上海时区自然日、周、月及最多90天的自定义日期；小时桶仅为消息条数。最近若干小时的独立人数不可用，必须明确回答无法提供，不能用今日人数或小时消息条数替代；即使此前回答称可以，也必须纠正。来源缺失和范围不足须说明。" };
     }
   }, { priority: 500 });
   for (const kind of ["overview", "review"] as const) {
@@ -24,7 +24,9 @@ export function registerSocialReadTools(api: any): void {
         type: "object", additionalProperties: false,
         properties: {
           sections: { type: "array", minItems: 1, maxItems: 5, uniqueItems: true, items: { type: "string", enum: sections } },
-          range: { type: "string", enum: ["today", "7d", "30d"], description: "Shanghai calendar days, default 7d." },
+          range: { type: "string", enum: ["today", "7d", "30d", "yesterday", "this_week", "last_week", "this_month", "last_month", "custom"], description: "Shanghai calendar days, default 7d." },
+          since: { type: "string", description: "Inclusive YYYY-MM-DD for custom range" },
+          until: { type: "string", description: "Inclusive YYYY-MM-DD for custom range" },
           activityPopulation: { type: "string", enum: ["contacts", "friends"], description: "Use friends when the user specifically asks about current friends; otherwise all recorded contacts. Only affects activity/recent contacts." },
           limit: { type: "integer", minimum: 1, maximum: 50, description: "Returned recent/top list size only, never a count cap; default 10." },
         }, required: ["sections"],
@@ -42,11 +44,13 @@ export function registerSocialReadTools(api: any): void {
         const callback = overview ? ctx?.getSocialOverview : ctx?.reviewConversations;
         if (!ctx || ctx.source !== "inbound" || !ctx.ownerAuthorized || ctx.senderId !== ctx.managedUserId || !callback)
           return failure("permission_denied_owner_only");
-        const allowed = overview ? ["sections", "range", "activityPopulation", "limit"] : ["days", "peerUserID", "limit", "cursor"];
+        const allowed = overview ? ["sections", "range", "since", "until", "activityPopulation", "limit"] : ["days", "peerUserID", "limit", "cursor"];
         if (!params || Object.keys(params).some(k => !allowed.includes(k))) return failure("invalid_parameters");
         if (overview && (!Array.isArray(params.sections) || !params.sections.length || params.sections.length > 5 || params.sections.some(s => !sections.includes(String(s)))))
           return failure("invalid_sections");
         try {
+          ctx.socialHistoryRead = true;
+          ctx.markSocialHistory?.();
           const result = await callback(params);
           return { content: [{ type: "text", text: JSON.stringify({ ...(result as object), sourcePurpose: "read_only_social", evidenceOnly: true }) }] };
         } catch {

@@ -142,7 +142,7 @@ export class InboundReplyTurn {
       }));
   }
   get voiceContext() { return { turnID: this.turnID, token: this.token }; }
-  async readOwnerData(kind: "social_overview" | "review_agent_conversations", params: Record<string, unknown>) {
+  async readOwnerData(kind: "resolve_attachment" | "resolve_voice" | "social_query" | "social_overview" | "review_agent_conversations", params: Record<string, unknown>) {
     if (!this.textDelivery || this.deliveryStarted) throw new Error("owner turn unavailable");
     return this.rpc("/claw/internal/tools/" + kind, { ...params, ...this.identity, ...this.voiceContext });
   }
