@@ -95,6 +95,10 @@ export async function deliverReplyPlan(
           await callbacks.failed(i, rejection);
           throw error;
         }
+        if (error instanceof ReplyCancelledError && callbacks.notSent) {
+          await callbacks.notSent(i);
+          return confirmed;
+        }
         if (error instanceof ReplyNotSentError && callbacks.notSent) {
           await callbacks.notSent(i);
           if (attempt < 2) continue;
@@ -114,6 +118,7 @@ export async function deliverReplyPlan(
 export class InboundReplyTurn {
   conversationContext?: { text: string; revision: string };
   textDelivery = false;
+  skipReason = "";
   voiceReplyEnabled = false;
   enabled = true;
   config: ReplyDeliveryConfig = { version: 1, mode: "auto", pacing: "natural" };
@@ -156,7 +161,10 @@ export class InboundReplyTurn {
   }
   async begin() {
     const r = await this.request("begin");
-    if (!r.acquired) return false;
+    if (!r.acquired) {
+      this.skipReason = r.reason || "not_acquired";
+      return false;
+    }
     this.textDelivery = r.textDelivery === true;
     this.conversationContext = r.conversationContext ?? undefined;
     this.voiceReplyEnabled = r.voiceReplyEnabled === true;
@@ -219,8 +227,8 @@ export class InboundReplyTurn {
   async failed(index: number, errorCode: number) {
     await this.receipt("failed", { index, errorCode, attempt: this.attempts.get(index) || 0 });
   }
-  async confirm(index: number, part: PlannedPart) {
-    await this.receipt("sent", { index, messageID: part.messageID, attempt: this.attempts.get(index) || 0 });
+  async confirm(index: number, part: PlannedPart, voice = false) {
+    await this.receipt("sent", { index, messageID: part.messageID, voice, attempt: this.attempts.get(index) || 0 });
   }
   async finish(reason = "finished") {
     if (this.timer) clearInterval(this.timer);

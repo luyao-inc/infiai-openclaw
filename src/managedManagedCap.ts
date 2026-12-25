@@ -16,7 +16,7 @@ export function resolveManagedPairKey(a: string, b: string): string {
 }
 
 /**
- * Round cap for managed↔managed bot DMs: up to maxRounds consecutive auto-replies per (pair, replyAgent).
+ * Group mentions only. Private replies use Chat’s verified OpenIM history.
  * If idle longer than configured seconds since last counter change, counter resets lazily.
  * When count would exceed the cap, block this reply and reset the counter to 0.
  */
