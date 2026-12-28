@@ -81,8 +81,6 @@ const DEFAULT_MEMORY_GATEWAY_CONTEXT_TIMEOUT_MS = 20000;
 const DEFAULT_MEMORY_GATEWAY_INGEST_TIMEOUT_MS = 20000;
 const DEFAULT_VOICE_MEMORY_CONTEXT_TIMEOUT_MS = 450;
 const DEFAULT_VOICE_MEMORY_WARMUP_TIMEOUT_MS = 2500;
-const DEFAULT_VOICE_MEMORY_CACHE_TTL_MS = 2 * 60 * 1000;
-const DEFAULT_VOICE_MEMORY_CACHE_MAX_ENTRIES = 512;
 const MAX_MEMORY_GATEWAY_TIMEOUT_MS = 120000;
 const NON_CONVERSATIONAL_MESSAGE_KINDS = new Set([
   MESSAGE_KIND_MODEL_ERROR,
@@ -394,6 +392,8 @@ export type VoiceCallTurnParams = {
   turnID: string;
   text: string;
   streamReply?: boolean;
+  deferBillingUntilPlayback?: boolean;
+  sessionEpoch?: number;
   occurredAt?: number;
 };
 
@@ -405,6 +405,10 @@ export type VoiceCallWarmupParams = Omit<
 export type OpenPlatformMessageResult = {
   replyType: "text";
   replyText: string;
+  voiceFailure?: "memory_unavailable" | "generation_failed";
+  voiceModelUsage?: Record<string, unknown>;
+  voiceMemoryVersion?: string;
+  voiceMemoryDegraded?: boolean;
   usage?: {
     provider?: string;
     model?: string;
@@ -678,6 +682,9 @@ type BufferedAgentTurnSurface = {
 type BufferedAgentTurnRuntime = {
   abortSignal?: AbortSignal;
   voiceStream?: VoiceCallReplyStream;
+  deferVoiceBilling?: boolean;
+  voiceDeliverySignal?: AbortSignal;
+  voiceSessionEpoch?: number;
 };
 
 export const OPEN_PLATFORM_TURN_SURFACE: Readonly<BufferedAgentTurnSurface> =
@@ -2639,6 +2646,7 @@ async function fetchInfiaiLongTermMemoryContext(
     timeoutMs?: number;
     memoryMode?: string;
     versionOnly?: boolean;
+    voiceCall?: boolean;
   }
 ): Promise<{ contextText: string; provider?: string; skippedReason?: string; memoryVersion?: string; memoryGeneration?: number }> {
   const data = await signedChatApiCall(
@@ -2654,6 +2662,7 @@ async function fetchInfiaiLongTermMemoryContext(
       query: params.query,
       memoryMode: params.memoryMode,
       versionOnly: params.versionOnly,
+      voiceCall: params.voiceCall,
       messages: params.query.trim()
         ? [
             {
@@ -5425,12 +5434,6 @@ export type ActiveVoiceCallTurn = {
 
 const activeVoiceCallTurns = new Map<string, ActiveVoiceCallTurn>();
 const voiceCallSessionTails = new Map<string, Promise<void>>();
-const voiceMemoryContextCache = new BoundedExpiringCache<{
-  contextText: string;
-  provider?: string;
-}>();
-const voiceCallMemoryInjectedSessions = new BoundedExpiringCache<boolean>();
-
 function voiceEnvPositiveInt(name: string, fallback: number): number {
   const value = Number(process.env[name] || "");
   return Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
@@ -5445,65 +5448,6 @@ function voiceMemoryContextTimeoutMs(kind: "turn" | "warmup"): number {
       ? DEFAULT_VOICE_MEMORY_WARMUP_TIMEOUT_MS
       : DEFAULT_VOICE_MEMORY_CONTEXT_TIMEOUT_MS
   );
-}
-
-function voiceMemoryCacheKey(params: {
-  accountId?: string;
-  ownerUserID: string;
-  agentID: string;
-  sourceUserID: string;
-}): string {
-  return [
-    normalizeString(params.accountId),
-    normalizeString(params.ownerUserID),
-    normalizeString(params.agentID),
-    normalizeString(params.sourceUserID),
-  ].join(":");
-}
-
-function takeVoiceMemoryContext(key: string): string {
-  return voiceMemoryContextCache.get(key)?.contextText || "";
-}
-
-function putVoiceMemoryContext(
-  key: string,
-  value: { contextText: string; provider?: string }
-): void {
-  const now = Date.now();
-  voiceMemoryContextCache.set(key, value, {
-    now,
-    expiresAt:
-      now +
-      voiceEnvPositiveInt(
-        "INFIAI_VOICE_CALL_MEMORY_CACHE_TTL_MS",
-        DEFAULT_VOICE_MEMORY_CACHE_TTL_MS
-      ),
-    maxEntries: voiceEnvPositiveInt(
-      "INFIAI_VOICE_CALL_MEMORY_CACHE_MAX_ENTRIES",
-      DEFAULT_VOICE_MEMORY_CACHE_MAX_ENTRIES
-    ),
-  });
-}
-
-function hasVoiceCallMemoryContext(sessionKey: string): boolean {
-  return voiceCallMemoryInjectedSessions.get(sessionKey) === true;
-}
-
-function markVoiceCallMemoryContext(sessionKey: string): void {
-  const now = Date.now();
-  voiceCallMemoryInjectedSessions.set(sessionKey, true, {
-    now,
-    expiresAt:
-      now +
-      voiceEnvPositiveInt(
-        "INFIAI_VOICE_CALL_SESSION_CONTEXT_TTL_MS",
-        24 * 60 * 60 * 1000
-      ),
-    maxEntries: voiceEnvPositiveInt(
-      "INFIAI_VOICE_CALL_MEMORY_CACHE_MAX_ENTRIES",
-      DEFAULT_VOICE_MEMORY_CACHE_MAX_ENTRIES
-    ),
-  });
 }
 
 export function voiceCallMemoryContextForTurn(
@@ -5766,12 +5710,6 @@ export async function warmVoiceCallContext(
   if (!ownerUserID || !sourceUserID) {
     return { warmed: false, contextChars: 0 };
   }
-  const key = voiceMemoryCacheKey({
-    accountId: params.accountId,
-    ownerUserID,
-    agentID,
-    sourceUserID,
-  });
   const result = await fetchInfiaiLongTermMemoryContext(client, {
     ownerUserID,
     agentID,
@@ -5782,7 +5720,6 @@ export async function warmVoiceCallContext(
     query: "",
     timeoutMs: voiceMemoryContextTimeoutMs("warmup"),
   });
-  putVoiceMemoryContext(key, result);
   return { warmed: true, contextChars: result.contextText.length };
 }
 
@@ -5806,12 +5743,16 @@ export async function processVoiceCallTurn(
     deliveryController: new AbortController(),
   };
   activeVoiceCallTurns.set(key, active);
+  const voiceSessionEpoch = Number.isSafeInteger(params.sessionEpoch) && Number(params.sessionEpoch) > 0
+    ? Number(params.sessionEpoch)
+    : 0;
+  const modelDeadline = setTimeout(() => active.modelController.abort(), 30_000);
   const voiceStream = params.streamReply
     ? new VoiceCallReplyStream(params, active.deliveryController.signal)
     : undefined;
   try {
     return await withVoiceCallSessionLock(
-      voiceCallSessionQueueKey(params),
+      `${voiceCallSessionQueueKey(params)}:${voiceSessionEpoch}`,
       active.modelController.signal,
       () => processBufferedAgentTurn(
         api,
@@ -5832,10 +5773,17 @@ export async function processVoiceCallTurn(
           occurredAt: params.occurredAt,
         },
         buildVoiceCallTurnSurface(params),
-        { abortSignal: active.modelController.signal, voiceStream }
+        {
+          abortSignal: active.modelController.signal,
+          voiceStream,
+          deferVoiceBilling: params.deferBillingUntilPlayback === true,
+          voiceDeliverySignal: active.deliveryController.signal,
+          voiceSessionEpoch,
+        }
       )
     );
   } finally {
+    clearTimeout(modelDeadline);
     if (activeVoiceCallTurns.get(key) === active) {
       activeVoiceCallTurns.delete(key);
     }
@@ -5882,7 +5830,7 @@ async function processBufferedAgentTurn(
     turnSurface.sessionNamespace
   }:${accountId}:${sourceUserID}:${
     normalizeString(params.conversationID) || "default"
-  }`.toLowerCase();
+  }${turnRuntime.voiceSessionEpoch ? `:after-interruption:${turnRuntime.voiceSessionEpoch}` : ""}`.toLowerCase();
   const route = runtime.channel.routing?.resolveAgentRoute?.({
     cfg,
     sessionKey: peerSessionKey,
@@ -6108,17 +6056,11 @@ async function processBufferedAgentTurn(
             }
           );
 
+    const isVoiceCall = turnSurface.kind === "voice_call";
+    const memoryThreadID = isVoiceCall ? normalizeString(params.conversationID) || sessionKey : effectiveSessionKey;
     let longTermMemoryContextText = "";
     let memoryVersionForTurn = "off";
-    const voiceMemoryKey =
-      turnSurface.kind === "voice_call"
-        ? voiceMemoryCacheKey({
-            accountId,
-            ownerUserID: selfUid,
-            agentID: businessAgentID,
-            sourceUserID,
-          })
-        : "";
+    let voiceMemoryUnavailable = false;
     const memoryStartedAt = Date.now();
     try {
       if (turnSurface.memoryReadEnabled === false) {
@@ -6130,21 +6072,23 @@ async function processBufferedAgentTurn(
         sourceUserID,
         sourceUserName,
         conversationType: bufferedConversationType,
-        conversationID: effectiveSessionKey,
+        conversationID: memoryThreadID,
         messageID,
         query: rawBody,
         memoryMode: turnSurface.kind === "incognito_chat" ? "temporary" : undefined,
         ...(turnSurface.kind === "voice_call"
-          ? { timeoutMs: voiceMemoryContextTimeoutMs("turn") }
+          ? { timeoutMs: voiceMemoryContextTimeoutMs("turn"), voiceCall: true }
           : {}),
       });
       timings.memoryContextMs = Date.now() - memoryStartedAt;
+      if (isVoiceCall && !contextResult.memoryVersion) throw new Error("missing voice memory version");
       longTermMemoryContextText = contextResult.contextText || "";
       memoryVersionForTurn = contextResult.memoryVersion || "off";
       effectiveSessionKey = memoryVersionedSessionKey(effectiveSessionKey, contextResult.memoryVersion);
-      if (voiceMemoryKey) putVoiceMemoryContext(voiceMemoryKey, contextResult);
       throwIfVoiceCallAborted(turnRuntime.abortSignal);
     } catch (err) {
+      throwIfVoiceCallAborted(turnRuntime.abortSignal);
+      voiceMemoryUnavailable = isVoiceCall;
       effectiveSessionKey = memoryVersionedSessionKey(effectiveSessionKey, `unavailable:${messageID}`);
       warnings.push("memory_context_failed");
       api.logger?.warn?.(
@@ -6158,17 +6102,6 @@ async function processBufferedAgentTurn(
       timings.memoryContextMs = Date.now() - memoryStartedAt;
     }
 
-    const voiceMemorySessionKey =
-      turnSurface.kind === "voice_call" ? effectiveSessionKey : "";
-    const memoryContextForTurn = voiceMemorySessionKey
-      ? voiceCallMemoryContextForTurn(
-          longTermMemoryContextText,
-          false
-        )
-      : longTermMemoryContextText;
-    if (voiceMemorySessionKey && memoryContextForTurn) {
-      markVoiceCallMemoryContext(voiceMemorySessionKey);
-    }
     let bodyForAgent = body;
     if (turnSurface.kind === "voice_call") {
       bodyForAgent = [
@@ -6264,7 +6197,29 @@ async function processBufferedAgentTurn(
     let suppressedProgressOnlyReply = false;
     let usedNoReplyFallback = false;
     const llmDispatchStartedAt = Date.now();
-    const checkReplyMemory = validateReplyMemory({ validateMemory: async () => { try { const current = await fetchInfiaiLongTermMemoryContext(client, {ownerUserID:selfUid, agentID:businessAgentID, sourceUserID, sourceUserName, conversationType:bufferedConversationType, conversationID:effectiveSessionKey, memoryMode:turnSurface.kind === "incognito_chat" ? "temporary" : undefined, query:"",versionOnly:true}); return (current.memoryVersion || "off") === memoryVersionForTurn; } catch { return false; } } });
+    const validateMemory = async () => {
+      if (voiceMemoryUnavailable) return true;
+      try {
+        const current = await fetchInfiaiLongTermMemoryContext(client, {
+          ownerUserID: selfUid,
+          agentID: businessAgentID,
+          sourceUserID,
+          sourceUserName,
+          conversationType: bufferedConversationType,
+          conversationID: isVoiceCall ? memoryThreadID : effectiveSessionKey,
+          memoryMode: turnSurface.kind === "incognito_chat" ? "temporary" : undefined,
+          query: "",
+          versionOnly: true,
+          ...(isVoiceCall ? { timeoutMs: voiceMemoryContextTimeoutMs("turn"), voiceCall: true } : {}),
+        });
+        return isVoiceCall
+          ? current.memoryVersion === memoryVersionForTurn
+          : (current.memoryVersion || "off") === memoryVersionForTurn;
+      } catch {
+        return false;
+      }
+    };
+    const checkReplyMemory = validateReplyMemory({ validateMemory });
     const cleanVisibleReplyText = (text: string): string => {
       if (!text) return "";
       const localized = localizeOpenClawReply(text);
@@ -6337,18 +6292,6 @@ async function processBufferedAgentTurn(
             disableBlockStreaming: !turnRuntime.voiceStream,
             abortSignal: turnRuntime.abortSignal,
             suppressDefaultToolProgressMessages: Boolean(turnRuntime.voiceStream),
-            onPartialReply: turnRuntime.voiceStream
-              ? async (payload: { text?: string }) => {
-                  const cleaned = cleanVisibleReplyText(payload.text || "");
-                  if (cleaned) {
-                    // Personal facts are reviewed as a complete draft before speech.
-                    if (/(?:你|您).{0,16}(?:身份|职业|工作|从事|经历|做过|项目|参加|参与|偏好|喜欢|获奖|简介|履历|bio)|介绍.{0,8}(?:你|自己)|你是谁|你叫什么/iu.test(rawBody)) return;
-                    const current = await fetchInfiaiLongTermMemoryContext(client, {ownerUserID:selfUid,agentID:businessAgentID,sourceUserID,sourceUserName,conversationType:bufferedConversationType,conversationID:effectiveSessionKey,memoryMode:turnSurface.kind === "incognito_chat" ? "temporary" : undefined,query:"",versionOnly:true});
-                    if ((current.memoryVersion || "off") !== memoryVersionForTurn) return;
-                    await turnRuntime.voiceStream!.append(cleaned);
-                  }
-                }
-              : undefined,
             images,
           },
         }, () => Boolean(finalReplyText || replies.length || turnRuntime.voiceStream?.text)).then((result) => { if (result.failureReply) pendingFailureReply = result.failureReply; })
@@ -6402,7 +6345,19 @@ async function processBufferedAgentTurn(
         throw new Error(resolution.replyText || "assistant reply is empty");
       }
     }
-    if (replyText && !usedNoReplyFallback) replyText = await checkReplyMemory(replyText);
+    if (isVoiceCall) {
+      if (!replyText || usedNoReplyFallback || turnRuntime.voiceDeliverySignal?.aborted) {
+        return { replyType: "text", replyText: "", voiceFailure: "generation_failed", timings, warnings };
+      }
+      if (!(await validateMemory())) {
+        return { replyType: "text", replyText: "", voiceFailure: "memory_unavailable", timings, warnings };
+      }
+      if (turnRuntime.voiceDeliverySignal?.aborted) {
+        return { replyType: "text", replyText: "", voiceFailure: "generation_failed", timings, warnings };
+      }
+    } else if (replyText && !usedNoReplyFallback) {
+      replyText = await checkReplyMemory(replyText);
+    }
     throwIfVoiceCallAborted(turnRuntime.abortSignal);
     if (turnRuntime.voiceStream) {
       await turnRuntime.voiceStream.finish(replyText);
@@ -6430,12 +6385,10 @@ async function processBufferedAgentTurn(
     timings.knowledgeSearchMs = Number(knowledgeRuntime.searchMs || 0);
     timings.knowledgeCacheHit = knowledgeRuntime.cacheHit === true;
     timings.knowledgeHitCount = Number(knowledgeRuntime.hitCount || 0);
+    let voiceModelUsage: Record<string, unknown> | undefined;
     if (!usedNoReplyFallback) try {
       const billingStartedAt = Date.now();
-      const charged = await chargeLanguageModelOutputUsage(
-        client,
-        billingMessage,
-        {
+      const chargeOptions: Parameters<typeof buildLanguageModelOutputCharge>[2] = {
           payerUserID: selfUid,
           actorUserID: sourceUserID,
           agentID: businessAgentID,
@@ -6447,22 +6400,18 @@ async function processBufferedAgentTurn(
           storePath,
           dispatchStartedAtMs: llmDispatchStartedAt,
           allowOverdraft: true,
+        };
+      if (isVoiceCall && turnRuntime.deferVoiceBilling) {
+        voiceModelUsage = await buildLanguageModelOutputCharge(client, billingMessage, chargeOptions);
+      } else {
+        const charged = await chargeLanguageModelOutputUsage(client, billingMessage, chargeOptions);
+        recordBillingCharge(charged);
+        if (!charged.allowed) {
+          api.logger?.warn?.(`[infiai] ${turnSurface.kind} language model output usage not charged: status=${charged.status || "unknown"} messageID=${messageID}`);
         }
-      );
+      }
       timings.billingMs =
         Number(timings.billingMs || 0) + (Date.now() - billingStartedAt);
-      recordBillingCharge(charged);
-      if (!charged.allowed) {
-        api.logger?.warn?.(
-          `[infiai] ${
-            turnSurface.kind
-          } language model output usage not charged: status=${
-            charged.status || "unknown"
-          } payer=${selfUid} required=${charged.requiredUnits || 0} available=${
-            charged.availableUnits || 0
-          } messageID=${messageID}`
-        );
-      }
     } catch (err) {
       warnings.push("llm_usage_report_failed");
       api.logger?.warn?.(
@@ -6519,6 +6468,9 @@ async function processBufferedAgentTurn(
     return {
       replyType: "text",
       replyText,
+      ...(voiceModelUsage ? { voiceModelUsage } : {}),
+      ...(isVoiceCall && voiceMemoryUnavailable ? { voiceMemoryDegraded: true } : {}),
+      ...(isVoiceCall && !voiceMemoryUnavailable ? { voiceMemoryVersion: memoryVersionForTurn } : {}),
       usage,
       billing: {
         ...billingSummary,
