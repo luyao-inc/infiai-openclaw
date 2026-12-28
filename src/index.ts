@@ -321,12 +321,15 @@ function registerVoiceCallGateway(api: any): void {
     return false;
   };
   const turnRegistered = registerMethod("infiai.voice_call_turn", turnHandler);
+  const playbackTurnRegistered = registerMethod("infiai.voice_call_turn_v2", async (input) =>
+    turnHandler({ ...resolveGatewayRequestParams(input), streamReply: false, deferBillingUntilPlayback: true })
+  );
   const cancelRegistered = registerMethod("infiai.voice_call_cancel", cancelHandler);
   const warmupRegistered = registerMethod(
     "infiai.voice_call_warmup",
     warmupHandler
   );
-  if (turnRegistered && cancelRegistered && warmupRegistered) {
+  if (turnRegistered && playbackTurnRegistered && cancelRegistered && warmupRegistered) {
     api.logger?.info?.("[infiai] voice call gateway methods registered");
     return;
   }
