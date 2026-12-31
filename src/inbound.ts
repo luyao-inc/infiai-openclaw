@@ -1,9 +1,10 @@
 import { memoryVersionedSessionKey } from "./memoryBoundary";
 import { dispatchWithReplyRecovery, classifyReplyFailure, friendlyReplyFailure, FRIENDLY_REPLY_FAILURE, FRIENDLY_CONTENT_REJECTION, FRIENDLY_INCOMPLETE_REPLY } from "./replyFailure";
 import { validateReplyMemory } from "./replyMemory";
-import { buildReplyPlan, REPLY_PLAN_PROMPT } from "./reply-plan";
+import {
+  buildReplyPlan, isReplyStopCommand, REPLY_PLAN_PROMPT, replyControlText, requestsStructuredReply, unwrapLegacyReplyMessages,
+} from "./reply-plan";
 import { plainMarkdownText } from "./plainMarkdownText";
-import { isReplyStopCommand, replyControlText } from "./reply-plan";
 import { InboundReplyTurn, ReplyNotSentError, ReplyCancelledError, ReplyCancellationScopes, deliverReplyPlan } from "./reply-delivery";
 import { aggregateModelUsage } from "./modelUsage";
 import { buildInboundMediaContext, promptMediaReference } from "./inboundMediaContext";
@@ -7515,7 +7516,10 @@ async function processInboundMessageInLane(
 
   const primaryModel = getAgentPrimaryModel(cfg, executionAgentId);
   const suggestionEnabled = suggestionsEnabled({ api, fromManagedBot: inboundFromManagedBot, interactive: interactiveInboundTurn && !group, ownerUserID: selfUid, clientSupportsSuggestions: supportsNextSuggestions(msg.ex) });
-  const suggestionResponse = configureSuggestionResponse(cfg, executionAgentId, primaryModel || "", suggestionEnabled);
+  const structuredReplyRequested = requestsStructuredReply(rawBody);
+  const suggestionResponse = configureSuggestionResponse(
+    cfg, executionAgentId, primaryModel || "", suggestionEnabled && !structuredReplyRequested
+  );
   const suggestionTurn = new SuggestionTurn({
     enabled: suggestionEnabled, format: suggestionResponse.format,
     messageBoundaries: Boolean(replyTurn?.textDelivery && replyTurn.enabled && replyTurn.config.mode === "auto"),
@@ -7718,6 +7722,9 @@ async function processInboundMessageInLane(
                   return;
                 }
                 const nextReply = payload.text ? suggestionTurn.parse(payload.text) : { text: "", items: [] };
+                if (replyTurn?.textDelivery && replyTurn.enabled && suggestionResponse.format === "tagged" && !structuredReplyRequested) {
+                  nextReply.text = unwrapLegacyReplyMessages(nextReply.text);
+                }
                 nextReply.text = nextReply.text.replace(/^MEDIA:\s*(\/root\/\.openclaw\/media\/[^\s]+)[ \t]*$/gm, (_line, image) => { images.add(image); return ""; }).trim();
                 if (images.size && await checkReplyMemory("") !== "") { images.clear(); nextReply.text = "请重新发送刚才的问题。"; }
                 if (!info?.kind || info.kind === "final") await deliverImages(images);

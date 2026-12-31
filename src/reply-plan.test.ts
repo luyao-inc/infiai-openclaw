@@ -8,9 +8,23 @@ import {
   MAX_REPLY_PART_ENCODED_BYTES,
   isReplyStopCommand,
   replyPartDelayMs,
+  unwrapLegacyReplyMessages,
 } from "./reply-plan";
 const config = effectiveReplyDelivery();
 const letters = (s: string) => s.replace(/\s/g, "");
+test("legacy compatibility unwraps only complete message envelopes outside code", () => {
+  const object = '{"messages":["第一段。","第二段。"]}';
+  assert.equal(unwrapLegacyReplyMessages(object), `第一段。\n${MESSAGE_SEPARATOR}\n第二段。`);
+  assert.equal(unwrapLegacyReplyMessages(`开头。『${object}』`), `开头。\n第一段。\n${MESSAGE_SEPARATOR}\n第二段。`);
+  for (const answer of [
+    `\`\`\`json\n${object}\n\`\`\``,
+    `接口示例：『${object}』`,
+    `${object}\n附上一句解释。`,
+    '{"messages":["甲"],"count":1}',
+    '{"messages":["甲",5]}',
+    '{"messages":["甲"',
+  ]) assert.equal(unwrapLegacyReplyMessages(answer), answer);
+});
 test("short reply stays whole, explicit boundaries are optional and not displayed", () => {
   assert.deepEqual(buildReplyPlan("收到，我来看看。", config), [
     "收到，我来看看。",
